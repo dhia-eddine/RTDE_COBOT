@@ -10,6 +10,10 @@ cd cobot control/RTDE_Python_Client_Library/examples
 
 Full RTDE description is available on [Universal Robots support site](https://www.universal-robots.com/support/)
 
+# o atha emnin el code.
+
+git clone https://github.com/UniversalRobots/RTDE_Python_Client_Library.git
+
 # Project structure
 
 ## rtde
