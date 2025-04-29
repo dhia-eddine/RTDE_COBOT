@@ -6,7 +6,6 @@ import threading
 import socket
 import os
 
-
 import socketio
 
 sys.path.append("..")
@@ -126,17 +125,8 @@ def list_to_setp(sp, values):
         setattr(sp, f"input_double_register_{i}", values[i])
     return sp
 
-# Setpoints (8 steps)
-setpoints = [
-    [-0.12, -0.43, 0.14, 0, 3.11, 0.04],
-    [-0.12, -0.51, 0.21, 0, 3.11, 0.04],
-    [-0.15, -0.55, 0.18, 0, 3.00, 0.07],
-    [-0.18, -0.47, 0.22, 0, 3.00, 0.07],
-    [-0.20, -0.43, 0.14, 0, 3.11, 0.04],
-    [-0.22, -0.51, 0.20, 0, 3.11, 0.04],
-    [-0.18, -0.57, 0.16, 0, 3.00, 0.07],
-    [-0.14, -0.45, 0.19, 0, 3.00, 0.07],
-]
+# Global setpoints variable (initially empty)
+setpoints = []
 
 class RobotThread(threading.Thread):
     def __init__(self):
@@ -147,8 +137,13 @@ class RobotThread(threading.Thread):
         self._pause_event = threading.Event()
         self._pause_event.set()  # Start unpaused
         self.dashboard = DashboardClient(ROBOT_HOST)
+        self.setpoints = []
+    
+    def set_setpoints(self, points):
+        self.setpoints = points
 
     def run(self):
+        global setpoints
         logger.info("Robot thread started.")
         
         # Initialize Dashboard Server
@@ -190,7 +185,13 @@ class RobotThread(threading.Thread):
 
         # Setpoint cycling variables
         setpoint_idx = 0
-        list_to_setp(setp, setpoints[setpoint_idx])
+
+        active_setpoints = self.setpoints if self.setpoints else setpoints
+        if not active_setpoints:
+            sio.emit("robot_error", {"message": "No setpoints provided"})
+            return
+
+        list_to_setp(setp, active_setpoints[setpoint_idx])
         watchdog.input_int_register_0 = 0
 
         if not con.send_start():
@@ -253,12 +254,12 @@ class RobotThread(threading.Thread):
                         logger.warning(f"Could not log all state fields: {e}")
                     last_log_time = now
 
-                # --- Setpoint switch logic (cycles through 8 setpoints) ---
+                # --- Setpoint switch logic (cycles through setpoints) ---
                 if hasattr(state, "output_int_register_0"):
                     if move_completed and getattr(state, "output_int_register_0", 0) == 1:
                         move_completed = False
-                        setpoint_idx = (setpoint_idx + 1) % len(setpoints)
-                        new_setp = setpoints[setpoint_idx]
+                        setpoint_idx = (setpoint_idx + 1) % len(active_setpoints)
+                        new_setp = active_setpoints[setpoint_idx]
                         list_to_setp(setp, new_setp)
                         logger.info(f"New pose = {new_setp}")
                         con.send(setp)
@@ -326,9 +327,25 @@ def connect(sid, environ):
 def disconnect(sid):
     logger.info(f"Client {sid} disconnected.")
 
+@sio.on("set_setpoints")
+def on_set_setpoints(sid, data):
+    global robot_thread, setpoints
+    points = data.get("setpoints")
+    if not points or not isinstance(points, list) or not all(isinstance(pt, list) and len(pt) == 6 for pt in points):
+        sio.emit("robot_error", {"message": "Invalid setpoints format"})
+        return
+
+    setpoints = points
+    if robot_thread and robot_thread.is_alive():
+        robot_thread.set_setpoints(points)
+        logger.info("Setpoints updated for running robot thread.")
+    else:
+        logger.info("Setpoints updated globally (will be used on next start).")
+    sio.emit("setpoints_updated", {"count": len(points)})
+
 @sio.on("start")
 def start_robot(sid):
-    global robot_thread
+    global robot_thread, setpoints
     if robot_thread and robot_thread.is_alive():
         if robot_thread.paused:
             robot_thread.resume()
@@ -337,6 +354,8 @@ def start_robot(sid):
             sio.emit("robot_status", {"status": "already_running"})
         return
     robot_thread = RobotThread()
+    # pass in setpoints on start (global or previously set)
+    robot_thread.set_setpoints(setpoints)
     robot_thread.start()
     sio.emit("robot_status", {"status": "running"})
 

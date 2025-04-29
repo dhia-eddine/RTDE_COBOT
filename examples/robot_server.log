@@ -1,0 +1,4 @@
+[2025-04-28 16:41:47] [INFO] Received trajectory request from client _vlY0voKU8WsgBeJAATR
+[2025-04-28 16:41:47] [INFO] Received 8 trajectory points
+[2025-04-28 16:41:47] [INFO] First point format: {"x": -0.12, "y": -0.43, "z": 0.14, "yaw": 0, "roll": 3.11, "pitch": 0.04}
+[2025-04-28 16:41:47] [INFO] Trajectory with 8 points loaded successfully
