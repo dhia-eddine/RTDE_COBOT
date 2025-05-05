@@ -408,6 +408,36 @@ def stop_robot(sid):
     else:
         sio.emit("robot_status", {"status": "already_stopped"})
 
+
+@sio.on("power_on")
+def handle_power_on(sid):
+    if robot_thread and robot_thread.dashboard:
+        result = robot_thread.dashboard.power_on()
+        sio.emit("robot_status", {"status": "power_on", "detail": result})
+
+@sio.on("power_off")
+def handle_power_off(sid):
+    if robot_thread and robot_thread.dashboard:
+        result = robot_thread.dashboard.power_off()
+        sio.emit("robot_status", {"status": "power_off", "detail": result})
+
+@sio.on("brake_release")
+def handle_brake_release(sid):
+    if robot_thread and robot_thread.dashboard:
+        result = robot_thread.dashboard.release_brake()
+        sio.emit("robot_status", {"status": "brake_released", "detail": result})
+
+@sio.on("recover_protective_stop")
+def recover_protective_stop(sid):
+    if robot_thread and robot_thread.dashboard:
+        res1 = robot_thread.dashboard.unlock_protective_stop()
+        res2 = robot_thread.dashboard.release_brake()
+        res3 = robot_thread.dashboard.play()
+        sio.emit("robot_status", {
+            "status": "recovered",
+            "detail": f"Unlock: {res1}; Brake: {res2}; Play: {res3}"
+        }, to=sid)
+
 # ... rest of the dashboard command handlers remain the same ...
 
 # --- Main entry point ---
