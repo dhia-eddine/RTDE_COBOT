@@ -15,7 +15,7 @@ import rtde.rtde as rtde
 import rtde.rtde_config as rtde_config
 
 # === Configuration ===
-ROBOT_HOST = "192.168.8.141"  # Update with your robot's IP address
+ROBOT_HOST = "192.168.1.20"  # Update with your robot's IP address
 ROBOT_PORT = 30004
 DASHBOARD_PORT = 29999  # UR Dashboard Server port
 CONFIG_FILENAME = "control_loop_configuration.xml"
