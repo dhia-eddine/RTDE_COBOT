@@ -438,6 +438,18 @@ def recover_protective_stop(sid):
             "detail": f"Unlock: {res1}; Brake: {res2}; Play: {res3}"
         }, to=sid)
 
+@sio.on("enable_robot")
+def enable_robot(sid):
+    # Power on, brake release, play (enable robot fully)
+    if robot_thread and robot_thread.dashboard:
+        res1 = robot_thread.dashboard.power_on()
+        res2 = robot_thread.dashboard.release_brake()
+        res3 = robot_thread.dashboard.play()
+        sio.emit("robot_status", {
+            "status": "enabled",
+            "detail": f"PowerOn: {res1}; Brake: {res2}; Play: {res3}"
+        }, to=sid)
+
 # ... rest of the dashboard command handlers remain the same ...
 
 # --- Main entry point ---
