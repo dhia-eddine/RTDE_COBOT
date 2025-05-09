@@ -8,7 +8,7 @@ import rtde.rtde as rtde
 import rtde.rtde_config as rtde_config
 
 # Configuration
-ROBOT_HOST = "192.168.8.1"
+ROBOT_HOST = "192.168.8.12"
 ROBOT_PORT = 30004
 CONFIG_FILENAME = "C:\\Users\\diama\\Desktop\\cobot control\\RTDE_Python_Client_Library\\examples\\rtde_configuration.xml"
 
