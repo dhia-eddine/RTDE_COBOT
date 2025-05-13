@@ -17,7 +17,7 @@ sio = socketio.Client()
 # Global variables
 robot = None
 receiver = None
-robot_ip = "192.168.1.20"  # Default IP, can be overridden
+robot_ip = "192.168.1.11"  # Default IP, can be overridden
 connected = False
 status_thread = None
 keep_running = True
