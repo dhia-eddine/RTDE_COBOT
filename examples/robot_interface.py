@@ -17,7 +17,7 @@ sio = socketio.Client()
 # Global variables
 robot = None
 receiver = None
-robot_ip = "192.168.1.11"  # Default IP, can be overridden
+robot_ip = "192.168.8.108"  # Default IP, can be overridden
 connected = False
 status_thread = None
 keep_running = True
@@ -191,7 +191,7 @@ def main():
     global robot_ip, status_thread, keep_running
     
     parser = argparse.ArgumentParser(description='UR10 Robot Interface')
-    parser.add_argument('--robot-ip', type=str, default="192.168.1.13",
+    parser.add_argument('--robot-ip', type=str, default="192.168.8.102",
                         help='IP address of the UR10 robot')
     parser.add_argument('--server-url', type=str, default="http://localhost:3000",
                         help='URL of the NestJS server')
