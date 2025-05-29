@@ -5,6 +5,8 @@ import time
 import threading
 import socket
 import os
+import requests
+import json
 
 import socketio
 import eventlet
@@ -22,6 +24,8 @@ CONFIG_FILENAME = "control_loop_configuration.xml"
 LOG_INTERVAL = 2  # seconds
 SOCKETIO_PORT = 5000
 SOCKETIO_HOST = "0.0.0.0"
+API_BASE_URL = "http://192.168.8.191:3000"  # Update with your API server address
+COBOT_REFERENCE = "UR10e"  # Update with your cobot reference
 
 # Set up Socket.IO server
 sio = socketio.Server(
@@ -36,6 +40,9 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("UR_RTDE")
 
 app = socketio.WSGIApp(sio)
+
+# Global counter for produced pieces
+produced_pieces = 0
 
 # --- Dashboard Server Client ---
 class DashboardClient:
@@ -122,6 +129,39 @@ def list_to_setp(sp, values):
         setattr(sp, f"input_double_register_{i}", values[i])
     return sp
 
+# --- KPI Database Functions ---
+def save_kpi_to_database(start_time, end_time, duration):
+    """
+    Save KPI data to the PostgreSQL database via API
+    """
+    global produced_pieces
+    
+    try:
+        # Prepare KPI data according to the provided entity structure
+        kpi_data = {
+            "startDate": time.strftime('%Y-%m-%dT%H:%M:%S.%fZ', time.gmtime(start_time)),
+            "endDate": time.strftime('%Y-%m-%dT%H:%M:%S.%fZ', time.gmtime(end_time)),
+            "sprayingTime": duration,  # Using duration as sprayingTime for this example
+            "quantityGlueUsed": None   # Not tracking glue in this example
+        }
+        
+        # Send POST request to API
+        url = f"{API_BASE_URL}/cobots/{COBOT_REFERENCE}/kpis"
+        headers = {'Content-Type': 'application/json'}
+        
+        response = requests.post(url, data=json.dumps(kpi_data), headers=headers)
+        
+        if response.status_code == 201 or response.status_code == 200:
+            logger.info(f"KPI data saved successfully: {response.json()}")
+            return True
+        else:
+            logger.error(f"Failed to save KPI data: {response.status_code} - {response.text}")
+            return False
+            
+    except Exception as e:
+        logger.error(f"Error saving KPI data: {str(e)}")
+        return False
+
 # Global setpoint storage
 setpoints = []
 
@@ -160,7 +200,7 @@ class RobotThread(threading.Thread):
         sio.emit("robot_status", {"status": "running"})
 
     def run(self):
-        global setpoints
+        global setpoints, produced_pieces
         logger.info("Robot thread started.")
         
         # Connect to dashboard server
@@ -297,14 +337,30 @@ class RobotThread(threading.Thread):
                             # Record end time when trajectory is complete
                             self.trajectory_end_time = time.time()
                             
-                            # Send trajectory completion event with timing data
+                            # Calculate duration
+                            duration = self.trajectory_end_time - self.manual_start_time
+                            
+                            # Increment produced pieces count
+                            global produced_pieces
+                            produced_pieces += 1
+                            
+                            # Save KPI to database
+                            kpi_saved = save_kpi_to_database(
+                                self.manual_start_time, 
+                                self.trajectory_end_time, 
+                                duration
+                            )
+                            
+                            # Send trajectory completion event with timing data and produced pieces
                             sio.emit("trajectory_end", {
                                 "start_time": self.manual_start_time,
                                 "end_time": self.trajectory_end_time,
-                                "duration": (self.trajectory_end_time - self.manual_start_time)
+                                "duration": duration,
+                                "produced_pieces": produced_pieces,
+                                "kpi_saved": kpi_saved
                             })
                             
-                            logger.info("Trajectory completed. Stopping robot thread.")
+                            logger.info(f"Trajectory completed. End Time: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.trajectory_end_time))}, Duration: {duration:.2f}s, Produced Pieces: {produced_pieces}, KPI Saved: {kpi_saved}")
                             break
                         else:
                             # Set next point
@@ -342,6 +398,8 @@ robot_thread = None
 def connect(sid, environ):
     logger.info(f"Client {sid} connected.")
     sio.emit("robot_status", {"status": "connected"}, to=sid)
+    # Send current produced pieces count to new clients
+    sio.emit("produced_pieces", {"count": produced_pieces}, to=sid)
 
 @sio.event
 def disconnect(sid):
@@ -396,10 +454,20 @@ def stop_robot(sid):
         # Record end time if trajectory was interrupted
         end_time = time.time()
         if robot_thread.manual_start_time and not robot_thread.trajectory_end_time:
-            sio.emit("trajectory_end", {
+            duration = end_time - robot_thread.manual_start_time
+            
+            # Save KPI for interrupted trajectory
+            kpi_saved = save_kpi_to_database(
+                robot_thread.manual_start_time, 
+                end_time, 
+                duration
+            )
+            
+            sio.emit("trajectory_stopped", {
                 "start_time": robot_thread.manual_start_time,
                 "end_time": end_time,
-                "duration": (end_time - robot_thread.manual_start_time)
+                "duration": duration,
+                "kpi_saved": kpi_saved
             })
         
         robot_thread.stop()
@@ -408,6 +476,19 @@ def stop_robot(sid):
     else:
         sio.emit("robot_status", {"status": "already_stopped"})
 
+@sio.on("get_produced_pieces")
+def get_produced_pieces(sid):
+    """Return the current produced pieces count"""
+    global produced_pieces
+    sio.emit("produced_pieces", {"count": produced_pieces}, to=sid)
+
+@sio.on("reset_produced_pieces")
+def reset_produced_pieces(sid):
+    """Reset the produced pieces counter to zero"""
+    global produced_pieces
+    produced_pieces = 0
+    sio.emit("produced_pieces", {"count": produced_pieces})
+    logger.info("Produced pieces counter reset to 0")
 
 @sio.on("power_on")
 def handle_power_on(sid):
@@ -425,36 +506,16 @@ def handle_power_off(sid):
 def handle_brake_release(sid):
     if robot_thread and robot_thread.dashboard:
         result = robot_thread.dashboard.release_brake()
-        sio.emit("robot_status", {"status": "brake_released", "detail": result})
+        sio.emit("robot_status", {"status": "brake_release", "detail": result})
 
 @sio.on("recover_protective_stop")
-def recover_protective_stop(sid):
+def handle_recover_protective_stop(sid):
     if robot_thread and robot_thread.dashboard:
-        res1 = robot_thread.dashboard.unlock_protective_stop()
-        res2 = robot_thread.dashboard.release_brake()
-        res3 = robot_thread.dashboard.play()
-        sio.emit("robot_status", {
-            "status": "recovered",
-            "detail": f"Unlock: {res1}; Brake: {res2}; Play: {res3}"
-        }, to=sid)
+        result = robot_thread.dashboard.unlock_protective_stop()
+        sio.emit("robot_status", {"status": "protective_stop_recovery", "detail": result})
 
-@sio.on("enable_robot")
-def enable_robot(sid):
-    # Power on, brake release, play (enable robot fully)
-    if robot_thread and robot_thread.dashboard:
-        res1 = robot_thread.dashboard.power_on()
-        res2 = robot_thread.dashboard.release_brake()
-        res3 = robot_thread.dashboard.play()
-        sio.emit("robot_status", {
-            "status": "enabled",
-            "detail": f"PowerOn: {res1}; Brake: {res2}; Play: {res3}"
-        }, to=sid)
-
-# ... rest of the dashboard command handlers remain the same ...
-
-# --- Main entry point ---
+# Main entry point
 if __name__ == "__main__":
-    import eventlet
-    import eventlet.wsgi
+    # Start the Socket.IO server
     logger.info(f"Starting Socket.IO server on {SOCKETIO_HOST}:{SOCKETIO_PORT}")
     eventlet.wsgi.server(eventlet.listen((SOCKETIO_HOST, SOCKETIO_PORT)), app)
