@@ -17,15 +17,15 @@ import rtde.rtde as rtde
 import rtde.rtde_config as rtde_config
 
 # === Configuration ===
-ROBOT_HOST = "192.168.8.108"  # Update with your robot's IP address
+ROBOT_HOST = "192.168.8.143"  # Update with your robot's IP address
 ROBOT_PORT = 30004
 DASHBOARD_PORT = 29999  # UR Dashboard Server port
 CONFIG_FILENAME = "control_loop_configuration.xml"
 LOG_INTERVAL = 2  # seconds
 SOCKETIO_PORT = 5000
 SOCKETIO_HOST = "0.0.0.0"
-API_BASE_URL = "http://192.168.8.191:3000"  # Update with your API server address
-COBOT_REFERENCE = "UR10e"  # Update with your cobot reference
+API_BASE_URL = "http://localhost:3000 "  # Update with your API server address
+COBOT_REFERENCE = "UR-test"  # Update with your cobot reference
 
 # Set up Socket.IO server
 sio = socketio.Server(
@@ -141,23 +141,21 @@ def save_kpi_to_database(start_time, end_time, duration):
         kpi_data = {
             "startDate": time.strftime('%Y-%m-%dT%H:%M:%S.%fZ', time.gmtime(start_time)),
             "endDate": time.strftime('%Y-%m-%dT%H:%M:%S.%fZ', time.gmtime(end_time)),
-            "sprayingTime": duration,  # Using duration as sprayingTime for this example
-            "quantityGlueUsed": None   # Not tracking glue in this example
+            "sprayingTime": duration
+            # "quantityGlueUsed": None  # add if needed and backend allows null
         }
-        
-        # Send POST request to API
+
+        # Use the actual backend host here (not localhost if not running on same machine)
         url = f"{API_BASE_URL}/cobots/{COBOT_REFERENCE}/kpis"
-        headers = {'Content-Type': 'application/json'}
-        
-        response = requests.post(url, data=json.dumps(kpi_data), headers=headers)
-        
-        if response.status_code == 201 or response.status_code == 200:
+        response = requests.post(url, json=kpi_data)  # using json= sets headers
+
+        if response.status_code in (200, 201):
             logger.info(f"KPI data saved successfully: {response.json()}")
             return True
         else:
             logger.error(f"Failed to save KPI data: {response.status_code} - {response.text}")
             return False
-            
+
     except Exception as e:
         logger.error(f"Error saving KPI data: {str(e)}")
         return False
