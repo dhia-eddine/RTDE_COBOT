@@ -9,7 +9,7 @@ import rtde.rtde as rtde
 import rtde.rtde_config as rtde_config
 
 # === Configuration ===
-ROBOT_HOST = "192.168.1.143"
+ROBOT_HOST = "192.168.1.16"
 ROBOT_PORT = 30004
 CONFIG_FILENAME = "control_loop_configuration.xml"
 LOG_INTERVAL = 0.1  # seconds
