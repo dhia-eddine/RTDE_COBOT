@@ -7,6 +7,10 @@ import socket
 import os
 import requests
 import json
+import psycopg2
+from psycopg2 import sql
+from datetime import datetime, timezone
+
 
 import socketio
 import eventlet
@@ -17,15 +21,21 @@ import rtde.rtde as rtde
 import rtde.rtde_config as rtde_config
 
 # === Configuration ===
-ROBOT_HOST = "192.168.1.16"  # Update with your robot's IP address
+ROBOT_HOST = "192.168.1.13"  # Update with your robot's IP address
 ROBOT_PORT = 30004
 DASHBOARD_PORT = 29999  # UR Dashboard Server port
 CONFIG_FILENAME = "control_loop_configuration.xml"
 LOG_INTERVAL = 2  # seconds
 SOCKETIO_PORT = 5000
 SOCKETIO_HOST = "0.0.0.0"
-API_BASE_URL = "http://localhost:3000 "  # Update with your API server address
 COBOT_REFERENCE = "UR-test"  # Update with your cobot reference
+
+# PostgreSQL connection settings
+POSTGRES_HOST = "127.0.0.1"
+POSTGRES_PORT = 5432
+POSTGRES_USER = "postgres"
+POSTGRES_PASSWORD = "1234"
+POSTGRES_DATABASE = "cobot_control_database"
 
 # Set up Socket.IO server
 sio = socketio.Server(
@@ -132,34 +142,47 @@ def list_to_setp(sp, values):
 # --- KPI Database Functions ---
 def save_kpi_to_database(start_time, end_time, duration):
     """
-    Save KPI data to the PostgreSQL database via API
+    Save KPI data directly to the PostgreSQL database
     """
     global produced_pieces
-    
+
     try:
-        # Prepare KPI data according to the provided entity structure
-        kpi_data = {
-            "startDate": time.strftime('%Y-%m-%dT%H:%M:%S.%fZ', time.gmtime(start_time)),
-            "endDate": time.strftime('%Y-%m-%dT%H:%M:%S.%fZ', time.gmtime(end_time)),
-            "sprayingTime": duration
-            # "quantityGlueUsed": None  # add if needed and backend allows null
-        }
+        # Use datetime (with timezone) for proper timestamp handling
+        start_date = datetime.fromtimestamp(start_time, tz=timezone.utc)
+        end_date = datetime.fromtimestamp(end_time, tz=timezone.utc)
+        spraying_time = float(duration) if duration is not None else None
 
-        # Use the actual backend host here (not localhost if not running on same machine)
-        url = f"{API_BASE_URL}/cobots/{COBOT_REFERENCE}/kpis"
-        response = requests.post(url, json=kpi_data)  # using json= sets headers
+        insert_query = sql.SQL("""
+            INSERT INTO kpi (
+                "cobotReference", "startDate", "endDate", "sprayingTime", "createdAt"
+            ) VALUES (%s, %s, %s, %s, NOW())
+        """)
 
-        if response.status_code in (200, 201):
-            logger.info(f"KPI data saved successfully: {response.json()}")
-            return True
-        else:
-            logger.error(f"Failed to save KPI data: {response.status_code} - {response.text}")
-            return False
+        values = (
+            COBOT_REFERENCE,
+            start_date,
+            end_date,
+            spraying_time
+        )
+
+        conn = psycopg2.connect(
+            host=POSTGRES_HOST,
+            port=POSTGRES_PORT,
+            user=POSTGRES_USER,
+            password=POSTGRES_PASSWORD,
+            dbname=POSTGRES_DATABASE
+        )
+        conn.autocommit = True
+        cur = conn.cursor()
+        cur.execute(insert_query, values)
+        cur.close()
+        conn.close()
+        logger.info(f"KPI data saved to PostgreSQL: {values}")
+        return True
 
     except Exception as e:
-        logger.error(f"Error saving KPI data: {str(e)}")
+        logger.error(f"Error saving KPI data to PostgreSQL: {str(e)}")
         return False
-
 # Global setpoint storage
 setpoints = []
 
