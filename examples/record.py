@@ -36,7 +36,7 @@ import rtde.csv_binary_writer as csv_binary_writer
 parser = argparse.ArgumentParser()
 
 parser.add_argument(
-    "--host", default="192.168.1.13", help="name of host to connect to (localhost)"
+    "--host", default="192.168.1.18", help="name of host to connect to (localhost)"
 )
 parser.add_argument("--port", type=int, default=30004, help="port number (30004)")
 parser.add_argument(
