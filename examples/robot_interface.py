@@ -191,7 +191,7 @@ def main():
     global robot_ip, status_thread, keep_running
     
     parser = argparse.ArgumentParser(description='UR10 Robot Interface')
-    parser.add_argument('--robot-ip', type=str, default="192.168.1.21",
+    parser.add_argument('--robot-ip', type=str, default="192.168.1.23",
                         help='IP address of the UR10 robot') 
     parser.add_argument('--server-url', type=str, default="http://localhost:3000",
                         help='URL of the NestJS server')
