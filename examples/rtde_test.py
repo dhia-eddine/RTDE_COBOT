@@ -1,3 +1,9 @@
+# Must run before anything else is imported: makes threading, socket and time cooperative
+# with eventlet. Without it, the robot thread's blocking RTDE calls and its sio.emit() calls
+# from another OS thread freeze the Socket.IO server until a trajectory finishes.
+import eventlet
+eventlet.monkey_patch()
+
 import sys
 import logging
 from pathlib import Path
@@ -13,7 +19,6 @@ from datetime import datetime, timezone
 
 
 import socketio
-import eventlet
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))  # finds the rtde package from any folder
 
@@ -27,6 +32,7 @@ DASHBOARD_PORT = 29999  # UR Dashboard Server port
 CONFIG_FILENAME = str(Path(__file__).resolve().parent / "control_loop_configuration.xml")
 LOG_INTERVAL = 2  # seconds
 SOCKETIO_PORT = 5000
+GO_DELAY_CYCLES = 3  # RTDE cycles (8 ms each) between writing a pose and starting the move
 SOCKETIO_HOST = "0.0.0.0"
 COBOT_REFERENCE = "UR-test"  # Update with your cobot reference
 
@@ -295,6 +301,7 @@ class RobotThread(threading.Thread):
         last_log_time = 0
         self.running = True
         move_completed = True
+        go_countdown = None  # cycles left before raising "go" for a freshly written pose
 
         try:
             while not self._stop_event.is_set():
@@ -347,31 +354,39 @@ class RobotThread(threading.Thread):
                         logger.warning(f"Could not log all state fields: {e}")
                     last_log_time = now
 
-                # --- Setpoint switching logic ---
+                # --- Setpoint handshake with rtde_control_loop.urp ---
+                # Program: output_int_register_0 = 1 -> ready for a point; it runs MoveL when
+                # input_int_register_0 (watchdog) = 1, then sets output 0 -> move done.
+                # The program copies the pose registers into `setp` in a separate thread, so the
+                # pose must be written a few cycles BEFORE raising "go"; sending both together
+                # made every MoveL use the previous pose (last waypoint never executed).
                 if hasattr(state, "output_int_register_0"):
-                    if move_completed and getattr(state, "output_int_register_0", 0) == 1:
-                        move_completed = False
-                        
-                        # Move to next setpoint
-                        setpoint_idx += 1
+                    robot_ready = getattr(state, "output_int_register_0", 0) == 1
+                    if go_countdown is not None:
+                        go_countdown -= 1
+                        if go_countdown <= 0:
+                            go_countdown = None
+                            move_completed = False
+                            watchdog.input_int_register_0 = 1
+                    elif move_completed and robot_ready:
                         if setpoint_idx >= len(active_setpoints):
                             # Record end time when trajectory is complete
                             self.trajectory_end_time = time.time()
-                            
+                        
                             # Calculate duration
                             duration = self.trajectory_end_time - self.manual_start_time
-                            
+                        
                             # Increment produced pieces count
                             global produced_pieces
                             produced_pieces += 1
-                            
+                        
                             # Save KPI to database
                             kpi_saved = save_kpi_to_database(
                                 self.manual_start_time, 
                                 self.trajectory_end_time, 
                                 duration
                             )
-                            
+                        
                             # Send trajectory completion event with timing data and produced pieces
                             sio.emit("trajectory_end", {
                                 "start_time": self.manual_start_time,
@@ -380,22 +395,20 @@ class RobotThread(threading.Thread):
                                 "produced_pieces": produced_pieces,
                                 "kpi_saved": kpi_saved
                             })
-                            
+                        
                             logger.info(f"Trajectory completed. End Time: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.trajectory_end_time))}, Duration: {duration:.2f}s, Produced Pieces: {produced_pieces}, KPI Saved: {kpi_saved}")
                             break
-                        else:
-                            # Set next point
-                            new_setp = active_setpoints[setpoint_idx]
-                            list_to_setp(setp, new_setp)
-                            logger.info(f"New pose = {new_setp}")
-                            con.send(setp)
-                        
-                        watchdog.input_int_register_0 = 1
-                    elif not move_completed and getattr(state, "output_int_register_0", 0) == 0:
-                        logger.info(f"Move to confirmed pose = {getattr(state, 'target_q', '?')}")
+                        new_setp = active_setpoints[setpoint_idx]
+                        list_to_setp(setp, new_setp)
+                        con.send(setp)
+                        logger.info(f"Waypoint {setpoint_idx + 1}/{len(active_setpoints)} = {new_setp}")
+                        setpoint_idx += 1
+                        go_countdown = GO_DELAY_CYCLES
+                    elif not move_completed and not robot_ready:
+                        logger.info(f"Reached waypoint {setpoint_idx}/{len(active_setpoints)}")
                         move_completed = True
                         watchdog.input_int_register_0 = 0
-                    
+
                     con.send(watchdog)
 
         except Exception as e:
@@ -542,7 +555,72 @@ def handle_recover_protective_stop(sid):
         sio.emit("robot_status", {"status": "protective_stop_recovery", "detail": result})
 
 # Main entry point
+# --- Live pose stream for the 3D digital twin ---
+# A read-only RTDE connection (outputs only, never writes registers) so it can run alongside
+# the control loop. A real thread reads from the robot; a Socket.IO background task emits the
+# latest sample, so emitting always happens on the eventlet hub.
+POSE_STREAM_HZ = 20
+latest_pose = None
+latest_pose_lock = threading.Lock()
+
+
+class PoseReaderThread(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+
+    def run(self):
+        global latest_pose
+        names = ["actual_q", "actual_TCP_pose", "robot_mode", "safety_mode", "runtime_state"]
+        types = ["VECTOR6D", "VECTOR6D", "INT32", "INT32", "UINT32"]
+        while True:
+            con = rtde.RTDE(ROBOT_HOST, ROBOT_PORT)
+            try:
+                con.connect()
+                con.get_controller_version()
+                if not con.send_output_setup(names, types, frequency=POSE_STREAM_HZ * 2):
+                    raise RuntimeError("pose stream output setup rejected")
+                if not con.send_start():
+                    raise RuntimeError("pose stream could not start")
+                logger.info("Pose stream connected to robot.")
+                while True:
+                    s = con.receive()
+                    if s is None:
+                        raise RuntimeError("pose stream lost connection")
+                    with latest_pose_lock:
+                        latest_pose = {
+                            "q": list(s.actual_q),
+                            "tcp": list(s.actual_TCP_pose),
+                            "robot_mode": s.robot_mode,
+                            "safety_mode": s.safety_mode,
+                            "runtime_state": s.runtime_state,
+                            "t": time.time(),
+                        }
+            except Exception as e:
+                logger.warning(f"Pose stream unavailable ({e}); retrying in 3 s")
+                with latest_pose_lock:
+                    latest_pose = None
+            finally:
+                try:
+                    con.disconnect()
+                except Exception:
+                    pass
+            time.sleep(3)
+
+
+def emit_pose_loop():
+    last_sent = None
+    while True:
+        with latest_pose_lock:
+            pose = latest_pose
+        if pose is not None and pose is not last_sent:
+            sio.emit("robot_pose", pose)
+            last_sent = pose
+        sio.sleep(1 / POSE_STREAM_HZ)
+
+
 if __name__ == "__main__":
+    PoseReaderThread().start()
+    sio.start_background_task(emit_pose_loop)
     # Start the Socket.IO server
     logger.info(f"Starting Socket.IO server on {SOCKETIO_HOST}:{SOCKETIO_PORT}")
     eventlet.wsgi.server(eventlet.listen((SOCKETIO_HOST, SOCKETIO_PORT)), app)
