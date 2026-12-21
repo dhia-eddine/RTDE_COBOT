@@ -15,16 +15,16 @@ from datetime import datetime, timezone
 import socketio
 import eventlet
 
-sys.path.append("..")
+sys.path.append(str(Path(__file__).resolve().parent.parent))  # finds the rtde package from any folder
 
 import rtde.rtde as rtde
 import rtde.rtde_config as rtde_config
 
 # === Configuration ===
-ROBOT_HOST = "192.168.1.18"  # Update with your robot's IP address
+ROBOT_HOST = "192.168.68.108"  # URSim VM (bridged on Wi-Fi)
 ROBOT_PORT = 30004
 DASHBOARD_PORT = 29999  # UR Dashboard Server port
-CONFIG_FILENAME = "control_loop_configuration.xml"
+CONFIG_FILENAME = str(Path(__file__).resolve().parent / "control_loop_configuration.xml")
 LOG_INTERVAL = 2  # seconds
 SOCKETIO_PORT = 5000
 SOCKETIO_HOST = "0.0.0.0"
@@ -418,6 +418,12 @@ robot_thread = None
 @sio.event
 def connect(sid, environ):
     logger.info(f"Client {sid} connected.")
+    # Emitting here would reach the client before the connection is acknowledged,
+    # which makes Socket.IO clients reject the connection. Send it just after instead.
+    sio.start_background_task(send_initial_state, sid)
+
+def send_initial_state(sid):
+    sio.sleep(0.1)
     sio.emit("robot_status", {"status": "connected"}, to=sid)
     # Send current produced pieces count to new clients
     sio.emit("produced_pieces", {"count": produced_pieces}, to=sid)

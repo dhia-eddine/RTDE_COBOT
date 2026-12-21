@@ -8,9 +8,10 @@ import rtde.rtde as rtde
 import rtde.rtde_config as rtde_config
 
 # Configuration
-ROBOT_HOST = "192.168.8.12"
+ROBOT_HOST = "192.168.68.108"  # URSim VM (bridged on Wi-Fi); real robot was 192.168.8.12
 ROBOT_PORT = 30004
-CONFIG_FILENAME = "C:\\Users\\diama\\Desktop\\cobot control\\RTDE_Python_Client_Library\\examples\\rtde_configuration.xml"
+# Resolved from this script's folder, so it works wherever the project is moved
+CONFIG_FILENAME = str(Path(__file__).resolve().parent / "examples" / "rtde_configuration.xml")
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -29,8 +30,11 @@ def main():
 
     # Connect to robot
     con = rtde.RTDE(ROBOT_HOST, ROBOT_PORT)
-    if not con.connect():
-        logger.error(f"Failed to connect to robot at {ROBOT_HOST}:{ROBOT_PORT}")
+    # connect() returns None on success and raises on failure
+    try:
+        con.connect()
+    except Exception as e:
+        logger.error(f"Failed to connect to robot at {ROBOT_HOST}:{ROBOT_PORT}: {e}")
         sys.exit(1)
 
     # Get controller version

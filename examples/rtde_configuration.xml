@@ -6,7 +6,7 @@
 		<field name="safety_mode" type="INT32" />
 		<field name="actual_q" type="VECTOR6D" />
 		<field name="actual_TCP_pose" type="VECTOR6D" />
-		<field name="actual_TCP_speed" type="INT32" />
+		<field name="actual_TCP_speed" type="VECTOR6D" />
 		<field name="actual_TCP_force" type="VECTOR6D" />
 		<field name="speed_scaling" type="DOUBLE" />
 		<field name="runtime_state" type="UINT32" />
