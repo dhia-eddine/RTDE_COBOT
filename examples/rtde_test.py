@@ -4,6 +4,7 @@
 import eventlet
 eventlet.monkey_patch()
 
+import re
 import sys
 import logging
 from pathlib import Path
@@ -33,6 +34,9 @@ CONFIG_FILENAME = str(Path(__file__).resolve().parent / "control_loop_configurat
 LOG_INTERVAL = 2  # seconds
 SOCKETIO_PORT = 5000
 GO_DELAY_CYCLES = 3  # RTDE cycles (8 ms each) between writing a pose and starting the move
+SCRIPT_PORT = 30002  # URScript commands: joint moves to the start of a paint job
+APPROACH_SPEED = 0.5  # rad/s
+APPROACH_ACCELERATION = 0.8  # rad/s^2
 SOCKETIO_HOST = "0.0.0.0"
 COBOT_REFERENCE = "UR-test"  # Update with your cobot reference
 
@@ -146,7 +150,7 @@ def list_to_setp(sp, values):
     return sp
 
 # --- KPI Database Functions ---
-def save_kpi_to_database(start_time, end_time, duration):
+def save_kpi_to_database(start_time, end_time, duration, glue_litres=None, glue_color=None):
     """
     Save KPI data directly to the PostgreSQL database
     """
@@ -160,15 +164,17 @@ def save_kpi_to_database(start_time, end_time, duration):
 
         insert_query = sql.SQL("""
             INSERT INTO kpi (
-                "cobotReference", "startDate", "endDate", "sprayingTime", "createdAt"
-            ) VALUES (%s, %s, %s, %s, NOW())
+                "cobotReference", "startDate", "endDate", "sprayingTime", "quantityGlueUsed", "glueColor", "createdAt"
+            ) VALUES (%s, %s, %s, %s, %s, %s, NOW())
         """)
 
         values = (
             COBOT_REFERENCE,
             start_date,
             end_date,
-            spraying_time
+            spraying_time,
+            glue_litres,
+            glue_color
         )
 
         conn = psycopg2.connect(
@@ -191,6 +197,84 @@ def save_kpi_to_database(start_time, end_time, duration):
         return False
 # Global setpoint storage
 setpoints = []
+paint_job = None  # {"spray": [bool per waypoint], "flow_ml_min": float, "color": "#rrggbb" or None} for paint trajectories
+
+
+def parse_paint(data, count):
+    """Validate the paint job sent with the setpoints; None when it is a plain trajectory."""
+    paint = data.get("paint")
+    if not isinstance(paint, dict):
+        return None
+    spray, flow = paint.get("spray"), paint.get("flow_ml_min")
+    if not isinstance(spray, list) or len(spray) != count or not isinstance(flow, (int, float)) or flow <= 0:
+        logger.warning("Ignoring invalid paint job")
+        return None
+    color = paint.get("color")
+    if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        color = None
+    return {"spray": [bool(s) for s in spray], "flow_ml_min": float(flow), "color": color and color.lower()}
+
+
+approach = None  # {"from": q, "route": [q, ...]}: joint moves to the first waypoint, used by the next start only
+
+
+def parse_approach(data):
+    """Validate the way to the start of a paint job; None when there is none."""
+    a = data.get("approach")
+    if not isinstance(a, dict):
+        return None
+    route = a.get("route")
+
+    def is_pose(q):
+        return (isinstance(q, list) and len(q) == 6
+                and all(isinstance(x, (int, float)) and not isinstance(x, bool) and abs(x) <= 6.2 for x in q))
+
+    if not is_pose(a.get("from")) or not isinstance(route, list) or not 1 <= len(route) <= 10 or not all(map(is_pose, route)):
+        logger.warning("Ignoring invalid approach")
+        return None
+    return {"from": a["from"], "route": route}
+
+
+def approach_script(route):
+    moves = "".join(f"  movej([{', '.join(f'{x:.6f}' for x in q)}], a={APPROACH_ACCELERATION}, v={APPROACH_SPEED})\n" for q in route)
+    return f"def move_to_start():\n{moves}end\n"
+
+
+class GunMeter:
+    """Measures how long the spray gun is on, and from that how much glue is used."""
+
+    def __init__(self, job):
+        self.job = job
+        self.on = False
+        self.seconds = 0.0
+        self._last = time.monotonic()
+
+    def update(self, waypoint, moving):
+        """Call every control cycle. `waypoint` = index of the point the robot is moving to."""
+        now = time.monotonic()
+        if self.on:
+            self.seconds += min(now - self._last, 0.5)  # a stall must not count as spraying
+        self._last = now
+        self.on = bool(self.job and moving and 0 <= waypoint < len(self.job["spray"]) and self.job["spray"][waypoint])
+
+    @property
+    def litres(self):
+        return self.job["flow_ml_min"] / 60 * self.seconds / 1000 if self.job else None
+
+    @property
+    def color(self):
+        return self.job["color"] if self.job else None
+
+def stop_reason(safety_mode):
+    """Why the safety system holds the robot, or None. 1 = normal, 2 = reduced, 5 = safeguard (continues by itself)."""
+    if safety_mode == 3:
+        return "Protective stop"
+    if safety_mode in (4, 8, 9):
+        return "Safety stop (joint limit, violation or fault)"
+    if safety_mode in (6, 7):
+        return "Emergency stop"
+    return None
+
 
 # Robot control thread
 class RobotThread(threading.Thread):
@@ -203,9 +287,11 @@ class RobotThread(threading.Thread):
         self._pause_event.set()  # Start unpaused
         self.dashboard = DashboardClient(ROBOT_HOST)
         self.setpoints = []
+        self.approach = None
         self.trajectory_start_time = start_time
         self.trajectory_end_time = None
         self.manual_start_time = start_time  # Store the button press time
+        self.gun = GunMeter(paint_job)
 
     def set_setpoints(self, points):
         self.setpoints = points
@@ -213,6 +299,51 @@ class RobotThread(threading.Thread):
     def stop(self):
         self.running = False
         self._stop_event.set()
+
+    def move_to_start(self, con, watchdog):
+        """Drive the joints through the approach. Returns None when the arm is there, else what went wrong ("" = stopped by the user)."""
+        state = con.receive()
+        if state is None:
+            return "No state received"
+        if max(abs(a - b) for a, b in zip(state.actual_q, self.approach["from"])) > 0.03:
+            return "The robot moved after Start was pressed. Press Start again."
+        goal = self.approach["route"][-1]
+        self.dashboard.stop()  # a program that is still loaded and running would refuse the move
+        with socket.create_connection((ROBOT_HOST, SCRIPT_PORT), timeout=3) as s:
+            s.sendall(approach_script(self.approach["route"]).encode("utf-8"))
+            logger.info(f"Moving to the start of the job, {len(self.approach['route'])} joint move(s)")
+            idle = 0.0
+            last = time.monotonic()
+            while not self._stop_event.is_set():
+                state = con.receive()
+                if state is None:
+                    return "No state received"
+                con.send(watchdog)
+                now = time.monotonic()
+                dt, last = now - last, now
+                problem = stop_reason(state.safety_mode)
+                if problem:
+                    return problem
+                if not self._pause_event.is_set():
+                    idle = 0.0
+                    continue
+                # Playing = 2. Idle at the goal: done. Idle anywhere else: the move was refused or cut short.
+                idle = 0.0 if state.runtime_state == 2 else idle + dt
+                there = max(abs(a - b) for a, b in zip(state.actual_q, goal)) < 0.005
+                if there and idle > 0.2:
+                    return None
+                if idle > 4:
+                    return ("The robot did not move to the start of the job. Check that it is switched on, its brakes are "
+                            "released and it is in Remote Control.")
+        return ""
+
+    def fail(self, message, code=None):
+        """End the job after a problem: tell the user and keep the glue that was used in the KPIs."""
+        logger.error(message)
+        self.trajectory_end_time = time.time()
+        if self.gun.seconds > 0:
+            save_kpi_to_database(self.manual_start_time, self.trajectory_end_time, self.gun.seconds, self.gun.litres, self.gun.color)
+        sio.emit("robot_error", {"message": message, "code": code})
 
     def pause(self):
         self.paused = True
@@ -297,17 +428,26 @@ class RobotThread(threading.Thread):
             "start_time": self.manual_start_time
         })
 
-        # Start robot if dashboard is connected
-        if dashboard_connected:
-            self.dashboard.play()
-            sio.emit("robot_status", {"status": "running"})
-
         last_log_time = 0
         self.running = True
         move_completed = True
         go_countdown = None  # cycles left before raising "go" for a freshly written pose
+        halted_since = None  # the program stopped by itself
 
         try:
+            if self.approach:
+                sio.emit("robot_status", {"status": "running"})
+                problem = self.move_to_start(con, watchdog)
+                if problem:
+                    self.fail(f"{problem} (on the way to the start of the job)" if problem.endswith("stop") else problem)
+                if problem is not None:
+                    self._stop_event.set()
+
+            # Start robot if dashboard is connected
+            if dashboard_connected and not self._stop_event.is_set():
+                self.dashboard.play()
+                sio.emit("robot_status", {"status": "running"})
+
             while not self._stop_event.is_set():
                 if not self.running:
                     logger.info("Robot thread stopped.")
@@ -321,23 +461,28 @@ class RobotThread(threading.Thread):
                     sio.emit("robot_error", {"message": "No state received"})
                     break
 
+                # The gun sprays only while moving to a waypoint marked "spray"
+                self.gun.update(setpoint_idx - 1, not move_completed and self._pause_event.is_set()
+                                and getattr(state, "runtime_state", 2) == 2)
+
                 if not self._pause_event.is_set():
                     con.send(watchdog)  # keep the input registers fed, hold the handshake
                     continue
 
-                # Safety mode handling
-                if hasattr(state, "safety_mode"):
-                    # UR robots: 1=normal, 2=reduce, 3=protective stop, 4=system emergency stop, etc.
-                    if getattr(state, "safety_mode", 0) in [3, 4]:
-                        logger.error("Protective Stop or Emergency Stop detected! Attempting recovery...")
-                        sio.emit("robot_error", {
-                            "message": "Protective Stop or Emergency Stop detected! Attempting recovery...",
-                            "code": "PROTECTIVE_STOP"
-                        })
-                        self.dashboard.unlock_protective_stop()
-                        self.dashboard.play()
-                        time.sleep(1)
-                        continue
+                # A stop ends the job. Unlocking and playing on by itself would drive the arm into the same problem again.
+                problem = stop_reason(getattr(state, "safety_mode", 1))
+                now = time.monotonic()
+                if problem or getattr(state, "runtime_state", 2) != 1:  # 1 = program stopped
+                    halted_since = None
+                else:
+                    halted_since = halted_since or now
+                    if now - halted_since > 3:
+                        problem = "The robot program stopped by itself"
+                if problem:
+                    where = f" on the way to point {max(1, setpoint_idx)} of {len(active_setpoints)}"
+                    self.fail(f"{problem}{where}. Look at the robot screen, clear the message, then press Start again.",
+                              "PROTECTIVE_STOP" if getattr(state, "safety_mode", 1) == 3 else None)
+                    break
 
                 # Log robot state periodically
                 now = time.time()
@@ -392,7 +537,9 @@ class RobotThread(threading.Thread):
                             kpi_saved = save_kpi_to_database(
                                 self.manual_start_time, 
                                 self.trajectory_end_time, 
-                                duration
+                                self.gun.seconds if self.gun.job else duration,
+                                self.gun.litres,
+                                self.gun.color
                             )
                         
                             # Send trajectory completion event with timing data and produced pieces
@@ -401,6 +548,7 @@ class RobotThread(threading.Thread):
                                 "end_time": self.trajectory_end_time,
                                 "duration": duration,
                                 "produced_pieces": produced_pieces,
+                                "glue_used": self.gun.litres,
                                 "kpi_saved": kpi_saved
                             })
                         
@@ -424,6 +572,7 @@ class RobotThread(threading.Thread):
             sio.emit("robot_error", {"message": str(e)})
 
         finally:
+            self.gun.on = False
             # Stop the robot program BEFORE dropping RTDE. The program reads RTDE input
             # registers; if it is still running when this client disconnects, the
             # controller raises a protective stop (C207A0 "Fieldbus input disconnected")
@@ -468,13 +617,15 @@ def disconnect(sid):
 
 @sio.on("set_setpoints")
 def on_set_setpoints(sid, data):
-    global robot_thread, setpoints
+    global robot_thread, setpoints, paint_job, approach
     points = data.get("setpoints")
     if not points or not isinstance(points, list) or not all(isinstance(pt, list) and len(pt) == 6 for pt in points):
         sio.emit("robot_error", {"message": "Invalid setpoints format"})
         return
 
     setpoints = points
+    paint_job = parse_paint(data, len(points))
+    approach = parse_approach(data)
     if robot_thread and robot_thread.is_alive():
         robot_thread.set_setpoints(points)
         logger.info("Setpoints updated for running robot thread.")
@@ -484,7 +635,7 @@ def on_set_setpoints(sid, data):
 
 @sio.on("start")
 def start_robot(sid):
-    global robot_thread, setpoints
+    global robot_thread, setpoints, approach
     if robot_thread and robot_thread.is_alive():
         if robot_thread.paused:
             robot_thread.resume()
@@ -493,10 +644,16 @@ def start_robot(sid):
             sio.emit("robot_status", {"status": "already_running"})
         return
     
+    if paint_job and not approach:
+        sio.emit("robot_error", {"message": "This paint job came without a safe way to its start. Refresh the page and press Start again."})
+        sio.emit("robot_status", {"status": "stopped"})
+        return
+
     # Create and start a new robot thread with current time as start time
     start_time = time.time()
     robot_thread = RobotThread(start_time)
     robot_thread.set_setpoints(setpoints)
+    robot_thread.approach, approach = approach, None
     robot_thread.start()
     sio.emit("robot_status", {"status": "running"})
 
@@ -521,13 +678,16 @@ def stop_robot(sid):
             kpi_saved = save_kpi_to_database(
                 robot_thread.manual_start_time, 
                 end_time, 
-                duration
+                robot_thread.gun.seconds if robot_thread.gun.job else duration,
+                robot_thread.gun.litres,
+                robot_thread.gun.color
             )
             
             sio.emit("trajectory_stopped", {
                 "start_time": robot_thread.manual_start_time,
                 "end_time": end_time,
                 "duration": duration,
+                "glue_used": robot_thread.gun.litres,
                 "kpi_saved": kpi_saved
             })
         
@@ -634,7 +794,11 @@ def emit_pose_loop():
         with latest_pose_lock:
             pose = latest_pose
         if pose is not None and pose is not last_sent:
-            sio.emit("robot_pose", pose)
+            run = robot_thread if robot_thread and robot_thread.is_alive() and robot_thread.gun.job else None
+            sio.emit("robot_pose", {**pose, "approach": True, "gun": {
+                "on": bool(run and run.gun.on),
+                "run": run.manual_start_time if run else 0,
+            }})
             last_sent = pose
         sio.sleep(1 / POSE_STREAM_HZ)
 
