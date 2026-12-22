@@ -26,7 +26,7 @@ import rtde.rtde as rtde
 import rtde.rtde_config as rtde_config
 
 # === Configuration ===
-ROBOT_HOST = "192.168.68.108"  # URSim VM (bridged on Wi-Fi)
+ROBOT_HOST = "192.168.68.107"  # URSim VM (bridged on Wi-Fi)
 ROBOT_PORT = 30004
 DASHBOARD_PORT = 29999  # UR Dashboard Server port
 CONFIG_FILENAME = str(Path(__file__).resolve().parent / "control_loop_configuration.xml")
@@ -217,12 +217,16 @@ class RobotThread(threading.Thread):
     def pause(self):
         self.paused = True
         self._pause_event.clear()
+        # Pause the program on the robot too, so it doesn't sit waiting on registers
+        # while the control loop below only keeps the RTDE link alive.
+        self.dashboard.pause()
         logger.info("Robot thread paused")
         sio.emit("robot_status", {"status": "paused"})
 
     def resume(self):
         self.paused = False
         self._pause_event.set()
+        self.dashboard.play()
         logger.info("Robot thread resumed")
         sio.emit("robot_status", {"status": "running"})
 
@@ -308,14 +312,18 @@ class RobotThread(threading.Thread):
                 if not self.running:
                     logger.info("Robot thread stopped.")
                     break
-                self._pause_event.wait()  # Block here if paused
-
-                # Receive robot state
+                # Receive robot state (also while paused: if we stop reading and writing,
+                # the controller drops the RTDE client and raises C207A0
+                # "Fieldbus input disconnected").
                 state = con.receive()
                 if state is None:
                     logger.warning("No state received. Exiting loop.")
                     sio.emit("robot_error", {"message": "No state received"})
                     break
+
+                if not self._pause_event.is_set():
+                    con.send(watchdog)  # keep the input registers fed, hold the handshake
+                    continue
 
                 # Safety mode handling
                 if hasattr(state, "safety_mode"):
@@ -416,6 +424,19 @@ class RobotThread(threading.Thread):
             sio.emit("robot_error", {"message": str(e)})
 
         finally:
+            # Stop the robot program BEFORE dropping RTDE. The program reads RTDE input
+            # registers; if it is still running when this client disconnects, the
+            # controller raises a protective stop (C207A0 "Fieldbus input disconnected")
+            # that has to be cleared by hand with "Enable Robot".
+            if dashboard_connected:
+                self.dashboard.stop()
+                for _ in range(25):  # up to ~0.2 s, keeping the registers fed meanwhile
+                    try:
+                        con.send(watchdog)
+                        if con.receive() is None:
+                            break
+                    except Exception:
+                        break
             # Clean up connections
             con.send_pause()
             con.disconnect()

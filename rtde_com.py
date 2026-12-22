@@ -8,7 +8,7 @@ import rtde.rtde as rtde
 import rtde.rtde_config as rtde_config
 
 # Configuration
-ROBOT_HOST = "192.168.68.108"  # URSim VM (bridged on Wi-Fi); real robot was 192.168.8.12
+ROBOT_HOST = "192.168.68.107"  # URSim VM (bridged on Wi-Fi); real robot was 192.168.8.12
 ROBOT_PORT = 30004
 # Resolved from this script's folder, so it works wherever the project is moved
 CONFIG_FILENAME = str(Path(__file__).resolve().parent / "examples" / "rtde_configuration.xml")
